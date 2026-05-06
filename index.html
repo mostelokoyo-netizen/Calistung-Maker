@@ -1,0 +1,556 @@
+import React, { useState, useRef, useEffect } from 'react';
+import { Upload, FileText, Image as ImageIcon, Copy, Download, Printer, Loader2, Sparkles, CheckCircle, AlertCircle, History, Trash2, FileType, Home, BookOpen, Edit3, Calculator, ArrowLeft, Layers } from 'lucide-react';
+
+export default function App() {
+  // Navigation State
+  const [currentScreen, setCurrentScreen] = useState('home'); // 'home' atau 'generator'
+  const [selectedCategory, setSelectedCategory] = useState(''); // 'membaca', 'menulis', 'berhitung'
+
+  // Input & Output State
+  const [mode, setMode] = useState('text'); // 'text', 'image'
+  const [textInput, setTextInput] = useState('');
+  const [fileData, setFileData] = useState({ file: null, preview: null, base64: '', type: '', name: '' });
+  const [jumlahSoal, setJumlahSoal] = useState(10); // State untuk mengatur jumlah soal
+  
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [resultText, setResultText] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
+  const [copySuccess, setCopySuccess] = useState(false);
+
+  // LocalStorage History State
+  const [history, setHistory] = useState([]);
+  const [showHistory, setShowHistory] = useState(false);
+
+  const fileInputRef = useRef(null);
+
+  // Load history on mount
+  useEffect(() => {
+    const savedHistory = localStorage.getItem('calistung_history');
+    if (savedHistory) {
+      try {
+        setHistory(JSON.parse(savedHistory));
+      } catch (e) {
+        console.error("Gagal memuat riwayat", e);
+      }
+    }
+  }, []);
+
+  // Helper: Exponential Backoff untuk API Fetch
+  const fetchWithRetry = async (url, options, retries = 5, backoff = 1000) => {
+    try {
+      const response = await fetch(url, options);
+      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+      return await response.json();
+    } catch (error) {
+      if (retries > 0) {
+        await new Promise(r => setTimeout(r, backoff));
+        return fetchWithRetry(url, options, retries - 1, backoff * 2);
+      } else {
+        throw error;
+      }
+    }
+  };
+
+  // Handle File Upload (Image & TXT)
+  const handleFileUpload = (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+
+    const isImage = file.type.startsWith('image/');
+    const isText = file.type === 'text/plain';
+
+    if (!isImage && !isText) {
+      setErrorMsg("Format file tidak didukung. Harap unggah gambar (.jpg/.png) atau file teks (.txt).");
+      return;
+    }
+
+    setErrorMsg('');
+    
+    if (isImage) {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        setFileData({
+          file: file,
+          preview: URL.createObjectURL(file),
+          base64: reader.result.split(',')[1],
+          type: file.type,
+          name: file.name
+        });
+        setMode('image');
+      };
+      reader.readAsDataURL(file);
+    } else if (isText) {
+      const reader = new FileReader();
+      reader.onload = (e) => {
+        setTextInput(e.target.result);
+        setFileData({ ...fileData, name: file.name });
+        setMode('text');
+      };
+      reader.readAsText(file);
+    }
+  };
+
+  // Panggil Gemini API
+  const handleGenerate = async () => {
+    if (mode === 'text' && !textInput.trim()) {
+      setErrorMsg("Mohon masukkan teks materi terlebih dahulu.");
+      return;
+    }
+    if (mode === 'image' && !fileData.base64) {
+      setErrorMsg("Mohon unggah gambar materi terlebih dahulu.");
+      return;
+    }
+
+    setErrorMsg('');
+    setIsGenerating(true);
+    setResultText('');
+    setCopySuccess(false);
+
+    const apiKey = ""; // Disediakan oleh environment
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+
+    // --- LOGIKA PROMPT BERDASARKAN KATEGORI ---
+    let categoryInstruction = "";
+    let totalSoal = jumlahSoal;
+    
+    if (selectedCategory === 'membaca') {
+      categoryInstruction = `**SOAL KATEGORI MEMBACA (${totalSoal} Soal)**
+Fokus: Pemahaman teks (5W1H), gagasan pokok, membaca informasi.
+- Buat kurang lebih setengah dari total soal berupa Pilihan Ganda (A, B, C, D).
+- Buat setengah sisanya berupa Isian Singkat atau Uraian Sederhana.`;
+    } else if (selectedCategory === 'menulis') {
+      categoryInstruction = `**SOAL KATEGORI MENULIS (${totalSoal} Soal)**
+Fokus: Ejaan, tanda baca (huruf kapital, titik, koma), menyusun kalimat/paragraf, sinonim/antonim.
+- Buat kurang lebih setengah dari total soal berupa Pilihan Ganda (A, B, C, D).
+- Buat setengah sisanya berupa Uraian (seperti memperbaiki kalimat salah, melengkapi kalimat rumpang, atau menyusun kata menjadi paragraf).`;
+    } else if (selectedCategory === 'berhitung') {
+      categoryInstruction = `**SOAL KATEGORI BERHITUNG / MATEMATIKA (${totalSoal} Soal)**
+Fokus: Bilangan cacah (s.d 10.000), penjumlahan/pengurangan bersusun, perkalian/pembagian dasar, pecahan, pengukuran, soal cerita.
+*Catatan Mutlak: Jika materi yang diberikan berupa teks narasi dan tidak mengandung angka, kamu WAJIB mengarang soal cerita matematika menggunakan nama tokoh atau TEMA dari materi tersebut.*
+- Buat kurang lebih setengah dari total soal berupa Pilihan Ganda (A, B, C, D).
+- Buat setengah sisanya berupa Cerita Uraian.`;
+    } else if (selectedCategory === 'campuran') {
+      categoryInstruction = `**SOAL KATEGORI CAMPURAN (${totalSoal} Soal)**
+Fokus: Gabungan komprehensif antara Membaca, Menulis, dan Berhitung.
+Bagilah total ${totalSoal} soal secara merata ke dalam 3 bagian:
+- **Bagian 1: Membaca** (Pemahaman teks, gagasan pokok. Campuran PG dan Isian).
+- **Bagian 2: Menulis** (Ejaan, tanda baca, menyusun kalimat. Campuran PG dan Isian/Uraian).
+- **Bagian 3: Berhitung** (Matematika dasar, soal cerita. Jika materi teks tidak ada angka, karang soal matematika bertema teks tersebut. Campuran PG dan Uraian).`;
+    }
+
+    const promptText = `Kamu adalah guru profesional dan ahli pembuat soal untuk siswa SD. 
+Berdasarkan materi yang diberikan (teks atau gambar), hasilkan paket soal khusus untuk bagian ${selectedCategory.toUpperCase()} sebanyak ${totalSoal} soal dengan struktur mutlak berikut:
+
+${categoryInstruction}
+
+**KUNCI JAWABAN & PEMBAHASAN**
+- Berikan kunci jawaban untuk seluruh ${totalSoal} soal di atas.
+- Sertakan PEMBAHASAN SINGKAT yang edukatif dan mudah dipahami anak SD untuk setiap jawaban.
+
+Gunakan bahasa Indonesia yang baku, ramah anak, dan mendidik. Tata letak (layout) harus rapi menggunakan format Markdown. Gunakan titik-titik (.....) untuk tempat siswa menjawab pada soal isian.`;
+
+    let parts = [{ text: promptText }];
+
+    if (mode === 'text') {
+      parts.push({ text: `\n\nMATERI:\n${textInput}` });
+    } else if (mode === 'image') {
+      parts.push({
+        inlineData: {
+          mimeType: fileData.type || "image/jpeg",
+          data: fileData.base64
+        }
+      });
+    }
+
+    const payload = {
+      contents: [{ parts }]
+    };
+
+    try {
+      const data = await fetchWithRetry(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+
+      const generatedContent = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (generatedContent) {
+        setResultText(generatedContent);
+        
+        // Simpan ke History
+        const catLabel = selectedCategory.charAt(0).toUpperCase() + selectedCategory.slice(1);
+        const newHistoryItem = {
+          id: Date.now(),
+          date: new Date().toLocaleString('id-ID'),
+          title: `[${catLabel}] ${mode === 'text' ? (textInput.substring(0, 20) + '...') : fileData.name}`,
+          content: generatedContent
+        };
+        const updatedHistory = [newHistoryItem, ...history].slice(0, 10); // Simpan max 10
+        setHistory(updatedHistory);
+        localStorage.setItem('calistung_history', JSON.stringify(updatedHistory));
+
+      } else {
+        setErrorMsg("Gagal membuat soal. Respon API kosong.");
+      }
+    } catch (err) {
+      setErrorMsg("Terjadi kesalahan jaringan atau server. Gagal memproses data.");
+      console.error(err);
+    } finally {
+      setIsGenerating(false);
+    }
+  };
+
+  // --- FUNGSI EKSPOR OUTPUT ---
+  const handleCopy = () => {
+    try {
+      const textarea = document.createElement('textarea');
+      textarea.value = resultText;
+      document.body.appendChild(textarea);
+      textarea.select();
+      document.execCommand('copy');
+      document.body.removeChild(textarea);
+      setCopySuccess(true);
+      setTimeout(() => setCopySuccess(false), 2000);
+    } catch (err) {
+      setErrorMsg("Gagal menyalin teks.");
+    }
+  };
+
+  const handleDownloadWord = () => {
+    const htmlContent = resultText
+      .replace(/\n/g, '<br>')
+      .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
+      .replace(/\*(.*?)\*/g, '<em>$1</em>');
+
+    const header = "<html xmlns:o='urn:schemas-microsoft-com:office:office' xmlns:w='urn:schemas-microsoft-com:office:word' xmlns='http://www.w3.org/TR/REC-html40'><head><meta charset='utf-8'><title>Soal Calistung</title></head><body>";
+    const footer = "</body></html>";
+    const sourceHTML = header + htmlContent + footer;
+    
+    const blob = new Blob(['\ufeff', sourceHTML], { type: 'application/msword' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `Soal_${selectedCategory}_Calistung.doc`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  };
+
+  const handleDownloadTXT = () => {
+    const blob = new Blob([resultText], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `Soal_${selectedCategory}_Calistung.txt`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  };
+
+  const handlePrintPDF = () => {
+    window.print();
+  };
+
+  const deleteHistory = (id) => {
+    const updated = history.filter(item => item.id !== id);
+    setHistory(updated);
+    localStorage.setItem('calistung_history', JSON.stringify(updated));
+  };
+
+  const loadFromHistory = (item) => {
+    setResultText(item.content);
+    setShowHistory(false);
+  };
+
+  // Navigasi Mode
+  const goToGenerator = (category) => {
+    setSelectedCategory(category);
+    setCurrentScreen('generator');
+    setResultText(''); // Reset hasil sebelumnya
+  };
+
+  const goToHome = () => {
+    setCurrentScreen('home');
+    setResultText('');
+  };
+
+  // Render markdown sederhana
+  const formatResultText = (text) => {
+    return text.split('\n').map((line, idx) => {
+      if (line.startsWith('# ')) return <h1 key={idx} className="text-2xl font-black mt-6 mb-2 text-indigo-900">{line.replace('# ', '')}</h1>;
+      if (line.startsWith('## ')) return <h2 key={idx} className="text-xl font-bold mt-5 mb-2 text-indigo-800">{line.replace('## ', '')}</h2>;
+      if (line.startsWith('### ')) return <h3 key={idx} className="text-lg font-bold mt-4 mb-2 text-indigo-700">{line.replace('### ', '')}</h3>;
+      let formattedLine = line.split('**').map((part, i) => i % 2 === 1 ? <strong key={i}>{part}</strong> : part);
+      return <p key={idx} className="mb-2 min-h-[1rem] leading-relaxed">{formattedLine}</p>;
+    });
+  };
+
+  // ==========================================
+  // TAMPILAN BERANDA (HOME)
+  // ==========================================
+  if (currentScreen === 'home') {
+    return (
+      <div className="min-h-screen bg-slate-50 flex flex-col font-sans p-6">
+        <header className="max-w-4xl mx-auto w-full mb-10 mt-10 text-center">
+          <div className="inline-flex items-center justify-center bg-indigo-600 text-white p-4 rounded-2xl shadow-lg mb-6">
+            <Sparkles size={36} className="mr-3" />
+            <h1 className="text-4xl font-extrabold tracking-tight">AI Calistung Maker</h1>
+          </div>
+          <p className="text-slate-600 text-xl font-medium">Pilih kategori soal yang ingin Anda buat hari ini.</p>
+        </header>
+
+        <main className="max-w-4xl mx-auto w-full grid grid-cols-1 md:grid-cols-2 gap-6">
+          <button onClick={() => goToGenerator('membaca')} className="group bg-white p-8 rounded-[32px] shadow-sm hover:shadow-xl border border-slate-100 transition-all hover:-translate-y-2 flex flex-col items-center text-center">
+            <div className="bg-blue-100 text-blue-600 p-6 rounded-full mb-6 group-hover:scale-110 transition-transform">
+              <BookOpen size={48} />
+            </div>
+            <h2 className="text-2xl font-bold text-slate-800 mb-2">Membaca</h2>
+            <p className="text-slate-500">Pemahaman teks, gagasan pokok, 5W1H, dan informasi visual.</p>
+          </button>
+
+          <button onClick={() => goToGenerator('menulis')} className="group bg-white p-8 rounded-[32px] shadow-sm hover:shadow-xl border border-slate-100 transition-all hover:-translate-y-2 flex flex-col items-center text-center">
+            <div className="bg-emerald-100 text-emerald-600 p-6 rounded-full mb-6 group-hover:scale-110 transition-transform">
+              <Edit3 size={48} />
+            </div>
+            <h2 className="text-2xl font-bold text-slate-800 mb-2">Menulis</h2>
+            <p className="text-slate-500">Ejaan, tanda baca, menyusun kalimat, dan paragraf.</p>
+          </button>
+
+          <button onClick={() => goToGenerator('berhitung')} className="group bg-white p-8 rounded-[32px] shadow-sm hover:shadow-xl border border-slate-100 transition-all hover:-translate-y-2 flex flex-col items-center text-center">
+            <div className="bg-orange-100 text-orange-600 p-6 rounded-full mb-6 group-hover:scale-110 transition-transform">
+              <Calculator size={48} />
+            </div>
+            <h2 className="text-2xl font-bold text-slate-800 mb-2">Berhitung</h2>
+            <p className="text-slate-500">Matematika, operasi hitung, pecahan, dan soal cerita.</p>
+          </button>
+
+          <button onClick={() => goToGenerator('campuran')} className="group bg-white p-8 rounded-[32px] shadow-sm hover:shadow-xl border border-slate-100 transition-all hover:-translate-y-2 flex flex-col items-center text-center">
+            <div className="bg-indigo-100 text-indigo-600 p-6 rounded-full mb-6 group-hover:scale-110 transition-transform">
+              <Layers size={48} />
+            </div>
+            <h2 className="text-2xl font-bold text-slate-800 mb-2">Campuran</h2>
+            <p className="text-slate-500">Paket lengkap gabungan soal Membaca, Menulis, dan Berhitung.</p>
+          </button>
+        </main>
+        
+        {/* Tampilkan Riwayat di Home jika ada */}
+        {history.length > 0 && (
+          <div className="max-w-4xl mx-auto w-full mt-12 bg-white p-6 rounded-3xl shadow-sm border border-slate-200">
+            <h3 className="text-lg font-bold text-slate-800 mb-4 flex items-center"><History className="mr-2 text-indigo-500"/> Riwayat Pembuatan Terakhir</h3>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {history.slice(0, 4).map(item => (
+                <div key={item.id} className="p-3 border border-slate-100 rounded-xl bg-slate-50 hover:bg-slate-100 transition cursor-pointer" onClick={() => { goToGenerator(item.title.match(/\[(.*?)\]/)[1].toLowerCase() || 'membaca'); loadFromHistory(item); }}>
+                  <p className="text-xs font-bold text-indigo-500">{item.date}</p>
+                  <p className="text-sm font-medium text-slate-700 truncate">{item.title}</p>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  // ==========================================
+  // TAMPILAN GENERATOR SOAL
+  // ==========================================
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-800 font-sans p-4 md:p-8 print:p-0 print:bg-white relative">
+      
+      {/* HEADER WITH HOME BUTTON */}
+      <header className="max-w-5xl mx-auto mb-8 flex flex-col md:flex-row items-center justify-between print:hidden">
+        <div className="flex items-center gap-4 w-full md:w-auto">
+          <button onClick={goToHome} className="p-3 bg-white border border-slate-200 rounded-xl hover:bg-indigo-50 hover:text-indigo-600 hover:border-indigo-200 transition shadow-sm text-slate-600 flex items-center font-bold">
+            <Home size={20} className="mr-2" /> Home
+          </button>
+          <div className="flex items-center">
+            {selectedCategory === 'membaca' && <div className="bg-blue-100 text-blue-600 p-2 rounded-lg mr-3"><BookOpen size={24}/></div>}
+            {selectedCategory === 'menulis' && <div className="bg-emerald-100 text-emerald-600 p-2 rounded-lg mr-3"><Edit3 size={24}/></div>}
+            {selectedCategory === 'berhitung' && <div className="bg-orange-100 text-orange-600 p-2 rounded-lg mr-3"><Calculator size={24}/></div>}
+            {selectedCategory === 'campuran' && <div className="bg-indigo-100 text-indigo-600 p-2 rounded-lg mr-3"><Layers size={24}/></div>}
+            <h1 className="text-2xl font-black tracking-tight text-slate-800 capitalize">Mode: {selectedCategory}</h1>
+          </div>
+        </div>
+        
+        <button 
+          onClick={() => setShowHistory(!showHistory)}
+          className="mt-4 md:mt-0 flex items-center px-4 py-2 bg-white border border-slate-200 hover:border-indigo-300 rounded-xl font-bold text-slate-600 hover:text-indigo-600 transition shadow-sm"
+        >
+          <History size={18} className="mr-2" /> Riwayat ({history.length})
+        </button>
+      </header>
+
+      {/* RIWAYAT (HISTORY) PANEL */}
+      {showHistory && (
+        <div className="max-w-5xl mx-auto mb-8 bg-white p-6 rounded-3xl shadow-lg border border-indigo-100 animate-in slide-in-from-top-4 print:hidden">
+          <h2 className="text-xl font-bold text-slate-800 mb-4 flex items-center"><History className="mr-2 text-indigo-500"/> Riwayat Pembuatan Soal</h2>
+          {history.length === 0 ? (
+            <p className="text-slate-500 italic text-center py-4 bg-slate-50 rounded-xl">Belum ada riwayat soal yang disimpan.</p>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {history.map((item) => (
+                <div key={item.id} className="p-4 border border-slate-200 rounded-xl hover:border-indigo-400 hover:shadow-md transition bg-slate-50 flex justify-between items-start">
+                  <div className="cursor-pointer flex-1" onClick={() => loadFromHistory(item)}>
+                    <p className="text-xs font-bold text-indigo-500 mb-1">{item.date}</p>
+                    <p className="text-sm font-medium text-slate-700 line-clamp-2">{item.title}</p>
+                  </div>
+                  <button onClick={() => deleteHistory(item.id)} className="ml-3 p-2 text-red-400 hover:bg-red-50 hover:text-red-600 rounded-lg transition">
+                    <Trash2 size={18} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      <main className="max-w-5xl mx-auto grid grid-cols-1 lg:grid-cols-12 gap-8">
+        
+        {/* KOLOM KIRI: PANEL INPUT */}
+        <section className="lg:col-span-5 flex flex-col gap-6 print:hidden">
+          <div className="bg-white rounded-3xl shadow-sm p-6 border border-slate-200">
+            <h2 className="text-lg font-bold text-slate-800 mb-4 border-b pb-2">1. Masukkan Materi Pembelajaran</h2>
+            
+            {/* TABS */}
+            <div className="flex space-x-2 mb-4 bg-slate-100 p-1 rounded-xl">
+              <button 
+                onClick={() => setMode('text')}
+                className={`flex-1 flex justify-center items-center py-2.5 rounded-lg font-bold transition-all text-sm ${mode === 'text' ? 'bg-white text-indigo-600 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}
+              >
+                <FileText size={16} className="mr-2" /> Teks Naskah
+              </button>
+              <button 
+                onClick={() => setMode('image')}
+                className={`flex-1 flex justify-center items-center py-2.5 rounded-lg font-bold transition-all text-sm ${mode === 'image' ? 'bg-white text-indigo-600 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}
+              >
+                <Upload size={16} className="mr-2" /> Upload File
+              </button>
+            </div>
+
+            {/* KONTEN INPUT */}
+            {mode === 'text' ? (
+              <div className="animate-in fade-in duration-300">
+                <textarea
+                  value={textInput}
+                  onChange={(e) => setTextInput(e.target.value)}
+                  placeholder="Ketik atau paste teks materi bacaan di sini..."
+                  className="w-full h-52 p-4 border-2 border-slate-200 rounded-2xl focus:border-indigo-500 focus:ring-4 focus:ring-indigo-100 transition-all resize-none text-slate-700"
+                />
+              </div>
+            ) : (
+              <div className="animate-in fade-in duration-300">
+                <div 
+                  onClick={() => fileInputRef.current?.click()}
+                  className="w-full h-52 border-2 border-dashed border-indigo-200 bg-indigo-50/50 rounded-2xl flex flex-col items-center justify-center cursor-pointer hover:bg-indigo-50 hover:border-indigo-400 transition-all relative overflow-hidden group"
+                >
+                  {fileData.preview ? (
+                    <img src={fileData.preview} alt="Preview" className="w-full h-full object-contain bg-slate-100" />
+                  ) : (
+                    <>
+                      <div className="bg-white p-4 rounded-full shadow-sm mb-3 group-hover:scale-110 transition">
+                        <ImageIcon size={32} className="text-indigo-400" />
+                      </div>
+                      <p className="text-indigo-900 font-bold">Klik untuk Unggah Gambar</p>
+                      <p className="text-indigo-400 text-xs mt-1">Dukung format: JPG, PNG, TXT</p>
+                    </>
+                  )}
+                </div>
+                <input type="file" ref={fileInputRef} onChange={handleFileUpload} accept="image/jpeg, image/png, text/plain" className="hidden" />
+                {fileData.name && <p className="text-sm text-slate-500 mt-2 text-center truncate px-2">File: {fileData.name}</p>}
+              </div>
+            )}
+
+            {/* INPUT JUMLAH SOAL */}
+            <div className="mt-6 animate-in fade-in duration-300">
+              <label className="block text-sm font-bold text-slate-700 mb-2">
+                Jumlah Soal yang Diinginkan:
+              </label>
+              <input
+                type="number"
+                min="1"
+                max="50"
+                value={jumlahSoal}
+                onChange={(e) => setJumlahSoal(parseInt(e.target.value) || 1)}
+                className="w-full p-4 border-2 border-slate-200 rounded-xl focus:border-indigo-500 focus:ring-4 focus:ring-indigo-100 transition-all text-slate-700 font-bold"
+                placeholder="Contoh: 10"
+              />
+              <p className="text-xs text-slate-500 mt-2">*Atur jumlah soal sesuai kebutuhan Anda (misal: 15, 20, 30, dst).</p>
+            </div>
+
+            {errorMsg && (
+              <div className="mt-4 p-3 bg-red-50 text-red-600 rounded-xl flex items-center font-medium text-sm">
+                <AlertCircle size={16} className="mr-2 flex-shrink-0" /> {errorMsg}
+              </div>
+            )}
+
+            <button
+              onClick={handleGenerate}
+              disabled={isGenerating}
+              className="w-full mt-6 bg-slate-800 text-white font-bold py-4 rounded-xl shadow-lg hover:shadow-xl hover:bg-slate-900 transition-all flex justify-center items-center disabled:opacity-70 disabled:cursor-not-allowed"
+            >
+              {isGenerating ? (
+                <><Loader2 className="animate-spin mr-2" /> AI Memproses Materi...</>
+              ) : (
+                <><Sparkles className="mr-2" /> Generate Soal {selectedCategory.charAt(0).toUpperCase() + selectedCategory.slice(1)}</>
+              )}
+            </button>
+          </div>
+        </section>
+
+        {/* KOLOM KANAN: PANEL HASIL SOAL */}
+        <section className="lg:col-span-7">
+          <div className={`bg-white rounded-3xl p-6 lg:p-8 min-h-[500px] border border-slate-200 transition-all print:border-none print:p-0 ${!resultText && !isGenerating ? 'flex flex-col items-center justify-center text-slate-400 bg-slate-50/50 border-dashed' : 'shadow-sm'}`}>
+            
+            {!resultText && !isGenerating ? (
+              <div className="text-center print:hidden">
+                <FileType size={64} className="mx-auto mb-4 text-slate-300" />
+                <h3 className="text-xl font-bold text-slate-500">Belum Ada Soal</h3>
+                <p className="text-sm text-slate-400 mt-2 max-w-sm mx-auto">Masukkan materi di panel sebelah kiri dan klik tombol Generate untuk melihat hasil soal khusus <b>{selectedCategory}</b>.</p>
+              </div>
+            ) : null}
+
+            {isGenerating && (
+              <div className="flex flex-col items-center justify-center py-32 text-indigo-500 animate-in fade-in print:hidden">
+                <Loader2 size={64} className="animate-spin mb-6" />
+                <h3 className="text-2xl font-black text-slate-800 mb-2">Meracik Soal {selectedCategory}...</h3>
+                <p className="text-slate-500">Menganalisis materi dan membuat soal beserta kunci jawaban.</p>
+              </div>
+            )}
+
+            {resultText && !isGenerating && (
+              <div className="animate-in fade-in duration-500">
+                {/* Action Buttons Header */}
+                <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center mb-6 pb-6 border-b border-slate-100 print:hidden gap-4">
+                  <h2 className="text-2xl font-bold text-slate-800">📋 Hasil Soal {selectedCategory.charAt(0).toUpperCase() + selectedCategory.slice(1)}</h2>
+                  
+                  <div className="flex flex-wrap gap-2 w-full sm:w-auto">
+                    <button onClick={handleCopy} className="flex-1 sm:flex-none flex items-center justify-center px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl transition text-sm">
+                      {copySuccess ? <CheckCircle size={16} className="mr-2 text-green-600"/> : <Copy size={16} className="mr-2"/>} {copySuccess ? 'Tersalin!' : 'Copy'}
+                    </button>
+                    <button onClick={handleDownloadWord} className="flex-1 sm:flex-none flex items-center justify-center px-4 py-2 bg-blue-50 hover:bg-blue-100 text-blue-700 font-bold rounded-xl transition text-sm">
+                      <FileText size={16} className="mr-2"/> DOCX
+                    </button>
+                    <button onClick={handleDownloadTXT} className="flex-1 sm:flex-none flex items-center justify-center px-4 py-2 bg-slate-800 hover:bg-slate-900 text-white font-bold rounded-xl transition text-sm">
+                      <FileText size={16} className="mr-2"/> TXT
+                    </button>
+                    <button onClick={handlePrintPDF} className="flex-1 sm:flex-none flex items-center justify-center px-4 py-2 bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold rounded-xl transition text-sm">
+                      <Printer size={16} className="mr-2"/> Cetak
+                    </button>
+                  </div>
+                </div>
+
+                {/* Area Konten Teks */}
+                <div className="prose prose-slate max-w-none text-slate-800 print:text-black">
+                  <div className="text-base leading-relaxed space-y-1">
+                    {formatResultText(resultText)}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        </section>
+
+      </main>
+    </div>
+  );
+}
